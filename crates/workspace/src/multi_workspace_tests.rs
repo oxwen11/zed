@@ -288,7 +288,7 @@ async fn test_open_new_window_does_not_open_sidebar_on_existing_window(cx: &mut 
 
     window
         .read_with(cx, |mw, _cx| {
-            assert!(!mw.sidebar_open(), "sidebar should start closed",);
+            assert!(mw.sidebar_open(), "sidebar should start open",);
         })
         .unwrap();
 
@@ -309,8 +309,8 @@ async fn test_open_new_window_does_not_open_sidebar_on_existing_window(cx: &mut 
     window
         .read_with(cx, |mw, _cx| {
             assert!(
-                !mw.sidebar_open(),
-                "opening a project in a new window must not open the sidebar on the original window",
+                mw.sidebar_open(),
+                "opening a project in a new window must not close the sidebar on the original window",
             );
         })
         .unwrap();
@@ -341,7 +341,7 @@ async fn test_open_directory_in_empty_workspace_does_not_open_sidebar(cx: &mut T
 
     window
         .read_with(cx, |mw, _cx| {
-            assert!(!mw.sidebar_open(), "sidebar should start closed");
+            assert!(mw.sidebar_open(), "sidebar should start open");
         })
         .unwrap();
 
@@ -365,8 +365,8 @@ async fn test_open_directory_in_empty_workspace_does_not_open_sidebar(cx: &mut T
     window
         .read_with(cx, |mw, _cx| {
             assert!(
-                !mw.sidebar_open(),
-                "opening a directory in a blank project via the file picker must not open the sidebar",
+                mw.sidebar_open(),
+                "opening a directory in a blank project via the file picker must not close the sidebar",
             );
         })
         .unwrap();

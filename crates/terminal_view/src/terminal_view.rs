@@ -109,8 +109,19 @@ pub fn init(cx: &mut App) {
 
     register_serializable_item::<TerminalView>(cx);
 
-    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
         workspace.register_action(TerminalView::deploy);
+        let Some(window) = window else {
+            return;
+        };
+        // Opening a folder does not go through NewWindow / open_new, so the
+        // center pane stays empty. After construction (and any restore), land
+        // on a PTY if nothing else is open.
+        cx.defer_in(window, |workspace, window, cx| {
+            if workspace.active_item(cx).is_none() {
+                open_default_center_terminal(workspace, window, cx);
+            }
+        });
     })
     .detach();
 

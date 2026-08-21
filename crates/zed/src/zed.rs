@@ -89,7 +89,7 @@ use std::{
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, SystemAppearance, ThemeRegistry, deserialize_icon_theme};
 use theme_settings::{ThemeSettings, load_user_theme};
-use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, Tooltip, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
 use util::{ResultExt, asset_str, maybe};
@@ -98,8 +98,8 @@ use vim_mode_setting::VimModeSetting;
 use workspace::notifications::{NotificationId, dismiss_app_notification, show_app_notification};
 
 use workspace::{
-    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, Panel, Toast, Workspace,
-    WorkspaceSettings, create_and_open_local_file,
+    AppState, MultiWorkspace, NewCenterTerminal, NewFile, NewWindow, OpenLog, Panel, Toast,
+    Workspace, WorkspaceSettings, create_and_open_local_file,
     notifications::simple_message_notification::MessageNotification, open_new,
 };
 use workspace::{
@@ -542,6 +542,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                         cx.new(|cx| Sidebar::new(multi_workspace_handle.clone(), window, cx));
                     multi_workspace_handle.update(cx, |multi_workspace, cx| {
                         multi_workspace.register_sidebar(sidebar, cx);
+                        multi_workspace.restore_open_sidebar(cx); // open without extra telemetry
                     });
                 })
                 .ok();
@@ -808,8 +809,22 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
-            initialize_agent_panel(workspace_handle, cx.clone()).map(|r| r.log_err()),
+            initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
+
+        workspace_handle
+            .update_in(cx, |workspace, window, cx| {
+                workspace.close_panel::<OutlinePanel>(window, cx);
+                workspace.close_panel::<GitPanel>(window, cx);
+                workspace.close_panel::<collab_ui::collab_panel::CollabPanel>(window, cx);
+                workspace.close_panel::<DebugPanel>(window, cx);
+                workspace.close_panel::<agent_ui::AgentPanel>(window, cx);
+                // Left chrome only; right file tree stays available.
+                workspace.force_close_side_docks(window, cx);
+                // Open last so the project panel wins on the right dock.
+                workspace.open_panel::<ProjectPanel>(window, cx);
+            })
+            .log_err();
 
         anyhow::Ok(())
     })
@@ -1460,6 +1475,15 @@ fn initialize_pane(
 ) {
     let workspace_handle = cx.weak_entity();
     pane.update(cx, |pane, cx| {
+        pane.set_render_tab_bar_buttons(cx, |_pane, _window, _cx| {
+            let plus = IconButton::new("new-center-terminal", IconName::Plus)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text("New Terminal"))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(NewCenterTerminal::default().boxed_clone(), cx);
+                });
+            (None, Some(plus.into_any_element()))
+        });
         pane.toolbar().update(cx, |toolbar, cx| {
             let multibuffer_hint = cx.new(|_| MultibufferHint::new());
             toolbar.add_item(multibuffer_hint, window, cx);

@@ -2155,6 +2155,7 @@ impl Workspace {
                                         dock.restore_state(window, cx);
                                     });
                                 }
+                                workspace.force_close_side_docks(window, cx);
                                 cx.notify();
                             });
                         })
@@ -2293,6 +2294,7 @@ impl Workspace {
                 dock.restore_state(window, cx);
             });
         }
+        self.force_close_side_docks(window, cx);
     }
 
     /// Returns which dock currently has focus, or `None` if focus is in the
@@ -2657,6 +2659,22 @@ impl Workspace {
 
     pub fn take_panels_task(&mut self) -> Option<Task<Result<()>>> {
         self._panels_task.take()
+    }
+
+    /// Close the left chrome dock and prevent persisted dock state from reopening it.
+    /// Right dock (project file tree) and bottom (terminal) dock are left alone.
+    pub fn force_close_side_docks(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_dock.update(cx, |dock, cx| {
+            dock.set_open(false, window, cx);
+            dock.suppress_serialized_open();
+        });
+
+        // Restore always shows the right file tree when a panel is already registered.
+        self.right_dock.update(cx, |dock, cx| {
+            if dock.panels_len() > 0 {
+                dock.set_open(true, window, cx);
+            }
+        });
     }
 
     pub fn user_store(&self) -> &Entity<UserStore> {
@@ -7481,6 +7499,7 @@ impl Workspace {
                     });
                 }
 
+                workspace.force_close_side_docks(window, cx);
                 workspace.restoring_workspace = false;
                 cx.notify();
             })?;
@@ -9797,7 +9816,7 @@ pub async fn apply_restored_multiworkspace_state(
     cx: &mut AsyncApp,
 ) {
     let MultiWorkspaceState {
-        sidebar_open,
+        sidebar_open: _,
         project_groups,
         sidebar_state,
         ..
@@ -9841,13 +9860,11 @@ pub async fn apply_restored_multiworkspace_state(
             .ok();
     }
 
-    if *sidebar_open {
-        window_handle
-            .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.restore_open_sidebar(cx);
-            })
-            .ok();
-    }
+    window_handle
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace.restore_open_sidebar(cx);
+        })
+        .ok();
 
     if let Some(sidebar_state) = sidebar_state {
         window_handle

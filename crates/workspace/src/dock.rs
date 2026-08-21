@@ -566,6 +566,20 @@ impl Dock {
         }
     }
 
+    /// Keep later restore_state() from reopening this dock (persisted session).
+    pub fn suppress_serialized_open(&mut self) {
+        if let Some(serialized) = &mut self.serialized_dock {
+            serialized.visible = false;
+            serialized.zoom = false;
+        } else {
+            self.serialized_dock = Some(DockData {
+                visible: false,
+                active_panel: None,
+                zoom: false,
+            });
+        }
+    }
+
     pub fn set_panel_zoomed(
         &mut self,
         panel: &AnyView,

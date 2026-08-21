@@ -1,0 +1,29 @@
+# Unsigned macOS build for Agentty. No Zed signing/notarization.
+# Does not publish to zed-industries. First launch: right-click Open.
+name: macos-unsigned-agentty
+on:
+  workflow_dispatch:
+
+jobs:
+  bundle:
+    runs-on: macos-14
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cmake
+        run: brew install cmake
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-apple-darwin
+      - name: Bundle unsigned macOS app
+        env:
+          MACOS_SIGNING_KEY: "-"
+          ALLOW_MISSING_LICENSES: "1"
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agentty-macos-aarch64
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
