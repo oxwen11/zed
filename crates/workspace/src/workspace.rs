@@ -1443,6 +1443,7 @@ pub struct Workspace {
     persisted_recent_navigation_history: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
     restoring_workspace: bool,
+    empty_center_item_opener: Option<fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -1911,6 +1912,7 @@ impl Workspace {
             persisted_recent_navigation_history: Vec::new(),
             last_active_project_path: None,
             restoring_workspace: false,
+            empty_center_item_opener: None,
         }
     }
 
@@ -1936,6 +1938,7 @@ impl Workspace {
 
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
+        let had_init = init.is_some();
         cx.spawn(async move |cx| {
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
             for path in abs_paths.into_iter() {
@@ -2161,6 +2164,16 @@ impl Workspace {
                         })
                         .log_err();
                 }
+            }
+
+            if !had_init {
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.open_empty_center_item_if_needed(window, cx);
+                        });
+                    })
+                    .log_err();
             }
 
             window
@@ -3097,6 +3110,26 @@ impl Workspace {
 
     pub fn set_terminal_provider(&mut self, provider: impl TerminalProvider + 'static) {
         self.terminal_provider = Some(Box::new(provider));
+    }
+
+    pub fn set_empty_center_item_opener(
+        &mut self,
+        opener: fn(&mut Workspace, &mut Window, &mut Context<Workspace>),
+    ) {
+        self.empty_center_item_opener = Some(opener);
+    }
+
+    pub fn open_empty_center_item_if_needed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_item(cx).is_some() {
+            return;
+        }
+        if let Some(opener) = self.empty_center_item_opener {
+            opener(self, window, cx);
+        }
     }
 
     pub fn set_debugger_provider(&mut self, provider: impl DebuggerProvider + 'static) {
@@ -10571,6 +10604,12 @@ pub fn open_workspace_by_id(
 
         window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
+                workspace.open_empty_center_item_if_needed(window, cx);
+            });
+        })?;
+
+        window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
                 workspace.serialize_workspace(window, cx);
             });
         })?;
@@ -11039,6 +11078,12 @@ async fn open_remote_project_inner(
             })
         })?
         .await?;
+
+    window.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_empty_center_item_if_needed(window, cx);
+        });
+    })?;
 
     workspace.update(cx, |workspace, cx| {
         for error in project_path_errors {

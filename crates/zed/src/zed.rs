@@ -3221,6 +3221,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths_action(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let app_state = init_test(cx);
         app_state
             .fs
@@ -3287,12 +3288,14 @@ mod tests {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     assert_eq!(workspace.worktrees(cx).count(), 2);
                     assert!(workspace.right_dock().read(cx).is_open());
+                    let pane = workspace.active_pane().read(cx);
+                    let pane_or_item_focused = pane.focus_handle(cx).is_focused(window)
+                        || pane.active_item().is_some_and(|item| {
+                            item.item_focus_handle(cx).contains_focused(window, cx)
+                        });
                     assert!(
-                        workspace
-                            .active_pane()
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window)
+                        pane_or_item_focused,
+                        "opening a folder should leave focus in the center pane (terminal)"
                     );
                 });
             })
@@ -3856,6 +3859,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_open_directory_opens_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/dir1"),
+                json!({
+                    "a.txt": ""
+                }),
+            )
+            .await;
+
+        cx.update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/dir1/"))],
+                app_state,
+                workspace::OpenOptions::default(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        let window = cx
+            .update(|cx| {
+                cx.windows()
+                    .first()
+                    .copied()
+                    .expect("opening a folder should create a workspace")
+                    .downcast::<MultiWorkspace>()
+            })
+            .unwrap();
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace
+                        .active_item(cx)
+                        .expect("opening a folder should open a center item")
+                        .downcast::<terminal_view::TerminalView>()
+                        .expect("empty folder workspace should land on a TerminalView");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_new_empty_workspace(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         cx.update(|cx| {
@@ -4066,6 +4118,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let app_state = init_test(cx);
 
         app_state
