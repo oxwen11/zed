@@ -1338,21 +1338,7 @@ fn register_actions(
                     cx,
                     |workspace, window, cx| {
                         cx.activate(true);
-                        // Create buffer synchronously to avoid flicker
-                        let project = workspace.project().clone();
-                        let buffer = project.update(cx, |project, cx| {
-                            project.create_local_buffer("", None, true, cx)
-                        });
-                        let editor = cx.new(|cx| {
-                            Editor::for_buffer(buffer, Some(project), window, cx)
-                        });
-                        workspace.add_item_to_active_pane(
-                            Box::new(editor),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        );
+                        terminal_view::open_default_center_terminal(workspace, window, cx);
                     },
                 )
                 .detach();
@@ -2952,8 +2938,8 @@ mod tests {
     };
     use workspace::MultiWorkspace;
     use workspace::{
-        NewFile, OpenOptions, OpenVisible, SERIALIZATION_THROTTLE_TIME, SaveIntent, SplitDirection,
-        WorkspaceHandle,
+        NewFile, NewWindow, OpenOptions, OpenVisible, SERIALIZATION_THROTTLE_TIME, SaveIntent,
+        SplitDirection, WorkspaceHandle,
         item::SaveOptions,
         item::{Item, ItemHandle},
         open_new, open_paths, pane,
@@ -3783,6 +3769,66 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_new_window_opens_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let _app_state = init_test(cx);
+        assert_eq!(cx.windows().len(), 0);
+
+        cx.update(|cx| cx.dispatch_action(&NewWindow));
+        cx.run_until_parked();
+
+        let first_window = cx
+            .update(|cx| {
+                cx.windows()
+                    .first()
+                    .copied()
+                    .expect("New Window should open a workspace")
+                    .downcast::<MultiWorkspace>()
+            })
+            .unwrap();
+        first_window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace
+                        .active_item(cx)
+                        .expect("new workspace should open a center item")
+                        .downcast::<terminal_view::TerminalView>()
+                        .expect("default center item should be a TerminalView");
+                });
+            })
+            .unwrap();
+
+        cx.dispatch_action(first_window.into(), NewWindow);
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            windows.len(),
+            2,
+            "New Window should open a second workspace"
+        );
+
+        for window in &windows {
+            window
+                .update(cx, |multi_workspace, _, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        workspace
+                            .active_item(cx)
+                            .expect("new window should open a center item")
+                            .downcast::<terminal_view::TerminalView>()
+                            .expect("new window should land on a TerminalView");
+                    });
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]

@@ -49,12 +49,12 @@ use ui::{
 };
 use util::ResultExt;
 use workspace::{
-    CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
-    ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
+    AppState, CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal,
+    NewWindow, Pane, ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
     },
-    register_serializable_item,
+    open_new, register_serializable_item,
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
     },
@@ -113,6 +113,30 @@ pub fn init(cx: &mut App) {
         workspace.register_action(TerminalView::deploy);
     })
     .detach();
+
+    cx.on_action(|_: &NewWindow, cx| {
+        let app_state = AppState::global(cx);
+        open_new(
+            Default::default(),
+            app_state,
+            cx,
+            |workspace, window, cx| {
+                cx.activate(true);
+                open_default_center_terminal(workspace, window, cx);
+            },
+        )
+        .detach_and_log_err(cx);
+    });
+}
+
+/// Opens a working PTY in the center pane. cwd is the workspace root when a
+/// worktree is open, otherwise the home directory.
+pub fn open_default_center_terminal(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    TerminalView::deploy(workspace, &NewCenterTerminal::default(), window, cx);
 }
 
 pub struct BlockProperties {
