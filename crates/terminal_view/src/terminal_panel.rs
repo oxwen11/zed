@@ -2248,6 +2248,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_empty_workspace_observe_new_opens_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        cx.run_until_parked();
+
+        window_handle
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace
+                        .active_item(cx)
+                        .expect("empty workspace should open a center item")
+                        .downcast::<TerminalView>()
+                        .expect("empty workspace should land on a TerminalView");
+                });
+            })
+            .expect("Failed to read auto-opened center terminal");
+
+        let panel_items =
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
+        assert_eq!(
+            panel_items, 0,
+            "auto-opened terminal should be a center pane item, not the dock panel"
+        );
+    }
+
+    #[gpui::test]
     async fn test_new_terminal_opens_in_center_when_center_terminal_focused(
         cx: &mut TestAppContext,
     ) {

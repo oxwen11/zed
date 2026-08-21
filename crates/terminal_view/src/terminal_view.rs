@@ -115,13 +115,9 @@ pub fn init(cx: &mut App) {
             return;
         };
         // Opening a folder does not go through NewWindow / open_new, so the
-        // center pane stays empty. After construction (and any restore), land
-        // on a PTY if nothing else is open.
-        cx.defer_in(window, |workspace, window, cx| {
-            if workspace.active_item(cx).is_none() {
-                open_default_center_terminal(workspace, window, cx);
-            }
-        });
+        // center pane stays empty. Wait until session restore finishes, then
+        // land on a PTY if nothing else is open.
+        cx.defer_in(window, open_center_terminal_if_empty);
     })
     .detach();
 
@@ -138,6 +134,20 @@ pub fn init(cx: &mut App) {
         )
         .detach_and_log_err(cx);
     });
+}
+
+fn open_center_terminal_if_empty(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if workspace.is_restoring_workspace() {
+        cx.defer_in(window, open_center_terminal_if_empty);
+        return;
+    }
+    if workspace.active_item(cx).is_none() {
+        open_default_center_terminal(workspace, window, cx);
+    }
 }
 
 /// Opens a working PTY in the center pane. cwd is the workspace root when a

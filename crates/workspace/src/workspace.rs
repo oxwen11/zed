@@ -2661,6 +2661,10 @@ impl Workspace {
         self._panels_task.take()
     }
 
+    pub fn is_restoring_workspace(&self) -> bool {
+        self.restoring_workspace
+    }
+
     /// Close the left chrome dock and prevent persisted dock state from reopening it.
     /// Right dock (project file tree) and bottom (terminal) dock are left alone.
     pub fn force_close_side_docks(&self, window: &mut Window, cx: &mut Context<Self>) {
