@@ -89,7 +89,7 @@ use std::{
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, SystemAppearance, ThemeRegistry, deserialize_icon_theme};
 use theme_settings::{ThemeSettings, load_user_theme};
-use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, Tooltip, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
 use util::{ResultExt, asset_str, maybe};
@@ -98,8 +98,8 @@ use vim_mode_setting::VimModeSetting;
 use workspace::notifications::{NotificationId, dismiss_app_notification, show_app_notification};
 
 use workspace::{
-    AppState, MultiWorkspace, NewFile, NewWindow, OpenLog, Panel, Toast, Workspace,
-    WorkspaceSettings, create_and_open_local_file,
+    AppState, MultiWorkspace, NewCenterTerminal, NewFile, NewWindow, OpenLog, Panel, Toast,
+    Workspace, WorkspaceSettings, create_and_open_local_file,
     notifications::simple_message_notification::MessageNotification, open_new,
 };
 use workspace::{
@@ -542,6 +542,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                         cx.new(|cx| Sidebar::new(multi_workspace_handle.clone(), window, cx));
                     multi_workspace_handle.update(cx, |multi_workspace, cx| {
                         multi_workspace.register_sidebar(sidebar, cx);
+                        multi_workspace.restore_open_sidebar(cx); // open without extra telemetry
                     });
                 })
                 .ok();
@@ -808,8 +809,22 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
-            initialize_agent_panel(workspace_handle, cx.clone()).map(|r| r.log_err()),
+            initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
+
+        workspace_handle
+            .update_in(cx, |workspace, window, cx| {
+                workspace.close_panel::<OutlinePanel>(window, cx);
+                workspace.close_panel::<GitPanel>(window, cx);
+                workspace.close_panel::<collab_ui::collab_panel::CollabPanel>(window, cx);
+                workspace.close_panel::<DebugPanel>(window, cx);
+                workspace.close_panel::<agent_ui::AgentPanel>(window, cx);
+                // Left chrome only; right file tree stays available.
+                workspace.force_close_side_docks(window, cx);
+                // Open last so the project panel wins on the right dock.
+                workspace.open_panel::<ProjectPanel>(window, cx);
+            })
+            .log_err();
 
         anyhow::Ok(())
     })
@@ -1338,21 +1353,7 @@ fn register_actions(
                     cx,
                     |workspace, window, cx| {
                         cx.activate(true);
-                        // Create buffer synchronously to avoid flicker
-                        let project = workspace.project().clone();
-                        let buffer = project.update(cx, |project, cx| {
-                            project.create_local_buffer("", None, true, cx)
-                        });
-                        let editor = cx.new(|cx| {
-                            Editor::for_buffer(buffer, Some(project), window, cx)
-                        });
-                        workspace.add_item_to_active_pane(
-                            Box::new(editor),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        );
+                        terminal_view::open_default_center_terminal(workspace, window, cx);
                     },
                 )
                 .detach();
@@ -1474,6 +1475,15 @@ fn initialize_pane(
 ) {
     let workspace_handle = cx.weak_entity();
     pane.update(cx, |pane, cx| {
+        pane.set_render_tab_bar_buttons(cx, |_pane, _window, _cx| {
+            let plus = IconButton::new("new-center-terminal", IconName::Plus)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text("New Terminal"))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(NewCenterTerminal::default().boxed_clone(), cx);
+                });
+            (None, Some(plus.into_any_element()))
+        });
         pane.toolbar().update(cx, |toolbar, cx| {
             let multibuffer_hint = cx.new(|_| MultibufferHint::new());
             toolbar.add_item(multibuffer_hint, window, cx);
@@ -2952,8 +2962,8 @@ mod tests {
     };
     use workspace::MultiWorkspace;
     use workspace::{
-        NewFile, OpenOptions, OpenVisible, SERIALIZATION_THROTTLE_TIME, SaveIntent, SplitDirection,
-        WorkspaceHandle,
+        NewFile, NewWindow, OpenOptions, OpenVisible, SERIALIZATION_THROTTLE_TIME, SaveIntent,
+        SplitDirection, WorkspaceHandle,
         item::SaveOptions,
         item::{Item, ItemHandle},
         open_new, open_paths, pane,
@@ -3211,6 +3221,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths_action(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let app_state = init_test(cx);
         app_state
             .fs
@@ -3277,12 +3288,14 @@ mod tests {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     assert_eq!(workspace.worktrees(cx).count(), 2);
                     assert!(workspace.right_dock().read(cx).is_open());
+                    let pane = workspace.active_pane().read(cx);
+                    let pane_or_item_focused = pane.focus_handle(cx).is_focused(window)
+                        || pane.active_item().is_some_and(|item| {
+                            item.item_focus_handle(cx).contains_focused(window, cx)
+                        });
                     assert!(
-                        workspace
-                            .active_pane()
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window)
+                        pane_or_item_focused,
+                        "opening a folder should leave focus in the center pane (terminal)"
                     );
                 });
             })
@@ -3786,6 +3799,115 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_new_window_opens_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let _app_state = init_test(cx);
+        assert_eq!(cx.windows().len(), 0);
+
+        cx.update(|cx| cx.dispatch_action(&NewWindow));
+        cx.run_until_parked();
+
+        let first_window = cx
+            .update(|cx| {
+                cx.windows()
+                    .first()
+                    .copied()
+                    .expect("New Window should open a workspace")
+                    .downcast::<MultiWorkspace>()
+            })
+            .unwrap();
+        first_window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace
+                        .active_item(cx)
+                        .expect("new workspace should open a center item")
+                        .downcast::<terminal_view::TerminalView>()
+                        .expect("default center item should be a TerminalView");
+                });
+            })
+            .unwrap();
+
+        cx.dispatch_action(first_window.into(), NewWindow);
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            windows.len(),
+            2,
+            "New Window should open a second workspace"
+        );
+
+        for window in &windows {
+            window
+                .update(cx, |multi_workspace, _, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        workspace
+                            .active_item(cx)
+                            .expect("new window should open a center item")
+                            .downcast::<terminal_view::TerminalView>()
+                            .expect("new window should land on a TerminalView");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_open_directory_opens_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/dir1"),
+                json!({
+                    "a.txt": ""
+                }),
+            )
+            .await;
+
+        cx.update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/dir1/"))],
+                app_state,
+                workspace::OpenOptions::default(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        let window = cx
+            .update(|cx| {
+                cx.windows()
+                    .first()
+                    .copied()
+                    .expect("opening a folder should create a workspace")
+                    .downcast::<MultiWorkspace>()
+            })
+            .unwrap();
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace
+                        .active_item(cx)
+                        .expect("opening a folder should open a center item")
+                        .downcast::<terminal_view::TerminalView>()
+                        .expect("empty folder workspace should land on a TerminalView");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_new_empty_workspace(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         cx.update(|cx| {
@@ -3996,6 +4118,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let app_state = init_test(cx);
 
         app_state

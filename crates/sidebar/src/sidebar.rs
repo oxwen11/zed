@@ -18,8 +18,8 @@ use agent_ui::threads_archive_view::{
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
     ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
-    ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
+    RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal, ThreadTitleRegenerationResult,
+    channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
@@ -54,7 +54,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
-    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
+    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, GradientFade,
     HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
     Scrollbars, Tab, ThreadItem, ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar,
     prelude::*, render_modifiers, right_click_menu,
@@ -69,7 +69,7 @@ use workspace::{
     ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
 };
 
-use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
+use git_ui_core::worktree_service::RemoteBranchName;
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
@@ -399,6 +399,7 @@ enum ListEntry {
         has_notifications: bool,
         is_active: bool,
         has_threads: bool,
+        worktree_count: usize,
     },
     Thread(Arc<ThreadEntry>),
     Terminal(TerminalEntry),
@@ -488,11 +489,10 @@ struct SidebarContents {
 enum EntryShape {
     ProjectHeader {
         key: ProjectGroupKey,
-        // Toggles the "No threads yet" empty-state row when not collapsed.
         has_threads: bool,
-        // Determines whether the "No threads yet" row is rendered (only shown when
-        // `!is_collapsed && !has_threads`).
         is_collapsed: bool,
+        // Height of the expanded header includes one row per worktree.
+        worktree_count: usize,
     },
     Thread(ThreadId),
     Terminal(TerminalId),
@@ -725,6 +725,93 @@ fn create_worktree_in_workspace(
             cx,
         );
     });
+}
+
+#[derive(Clone)]
+struct SidebarWorktreeRow {
+    path: PathBuf,
+    name: SharedString,
+    branch: Option<SharedString>,
+    is_active: bool,
+}
+
+fn worktree_rows_for_project_group(
+    key: &ProjectGroupKey,
+    multi_workspace: &MultiWorkspace,
+    cx: &App,
+) -> Vec<SidebarWorktreeRow> {
+    let group_workspaces = multi_workspace.workspaces_for_project_group(key, cx);
+    let active_paths: HashSet<PathBuf> = multi_workspace
+        .workspace()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect();
+
+    let mut branch_by_path: HashMap<PathBuf, SharedString> = HashMap::new();
+    for workspace in &group_workspaces {
+        let project = workspace.read(cx).project().read(cx);
+        for repo in project.repositories(cx).values() {
+            let snapshot = repo.read(cx).snapshot();
+            if let Some(branch) = &snapshot.branch {
+                branch_by_path.insert(
+                    snapshot.work_directory_abs_path.to_path_buf(),
+                    SharedString::from(Arc::<str>::from(branch.name())),
+                );
+            }
+            for linked_wt in snapshot.linked_worktrees() {
+                if let Some(branch) = linked_wt.branch_name() {
+                    branch_by_path.insert(
+                        linked_wt.path.clone(),
+                        SharedString::from(Arc::<str>::from(branch)),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut rows = Vec::new();
+    let mut push_path = |path: PathBuf, name: Option<SharedString>| {
+        if !seen.insert(path.clone()) {
+            return;
+        }
+        let name = name.unwrap_or_else(|| {
+            path.file_name()
+                .map(|name| SharedString::from(name.to_string_lossy().to_string()))
+                .unwrap_or_else(|| SharedString::from(path.to_string_lossy().to_string()))
+        });
+        let branch = branch_by_path.get(&path).cloned();
+        let is_active = active_paths.contains(&path);
+        rows.push(SidebarWorktreeRow {
+            path,
+            name,
+            branch,
+            is_active,
+        });
+    };
+
+    for path in key.path_list().paths() {
+        push_path(path.clone(), None);
+    }
+
+    for workspace in &group_workspaces {
+        for worktree in workspace.read(cx).visible_worktrees(cx) {
+            let worktree = worktree.read(cx);
+            push_path(
+                worktree.abs_path().to_path_buf(),
+                Some(SharedString::from(worktree.root_name_str().to_string())),
+            );
+        }
+    }
+
+    for path_list in linked_worktree_path_lists_for_workspaces(&group_workspaces, cx) {
+        for path in path_list.paths() {
+            push_path(path.clone(), None);
+        }
+    }
+
+    rows
 }
 
 /// The sidebar re-derives its entire entry list from scratch on every
@@ -1324,6 +1411,127 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
+    fn activate_or_open_worktree(
+        &mut self,
+        key: &ProjectGroupKey,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_list = PathList::new(std::slice::from_ref(&path));
+        let host = key.host();
+
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            if let Some(workspace) =
+                multi_workspace
+                    .read(cx)
+                    .workspace_for_paths(&path_list, host.as_ref(), cx)
+            {
+                self.activate_workspace(&workspace, window, cx);
+                self.selection = None;
+                return;
+            }
+
+            for workspace in multi_workspace
+                .read(cx)
+                .workspaces_for_project_group(key, cx)
+            {
+                let roots = workspace.read(cx).root_paths(cx);
+                if roots.iter().any(|root| root.as_ref() == path.as_path()) {
+                    self.activate_workspace(&workspace, window, cx);
+                    self.selection = None;
+                    return;
+                }
+            }
+        }
+
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let provisional_key = Some(key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+
+        let task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
+                path_list,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            result?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn create_worktree_for_group(
+        &mut self,
+        key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_group_expanded(key, true, cx);
+        if let Some(workspace) = self.workspace_for_group(key, cx) {
+            create_worktree_in_workspace(
+                &workspace,
+                NewWorktreeBranchTarget::CurrentBranch,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let path_list = key.path_list().clone();
+        let host = key.host();
+        let provisional_key = Some(key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+
+        let task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
+                path_list,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            let workspace = result?;
+            _this.update_in(cx, |_this, window, cx| {
+                create_worktree_in_workspace(
+                    &workspace,
+                    NewWorktreeBranchTarget::CurrentBranch,
+                    window,
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// Rebuilds the sidebar contents from current workspace and thread state.
     ///
     /// Iterates [`MultiWorkspace::project_group_keys`] to determine project
@@ -1810,7 +2018,7 @@ impl Sidebar {
                             thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
                         })
             };
-            let has_threads = has_visible_rows || has_stored_thread_rows;
+            let _has_threads = has_visible_rows || has_stored_thread_rows;
 
             if !query.is_empty() {
                 let workspace_highlight_positions =
@@ -1882,6 +2090,7 @@ impl Sidebar {
                     .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
 
                 project_header_indices.push(entries.len());
+                let worktree_count = worktree_rows_for_project_group(group_key, mw, cx).len();
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
@@ -1890,16 +2099,17 @@ impl Sidebar {
                     waiting_thread_count,
                     has_notifications: has_thread_notifications || has_terminal_notifications,
                     is_active,
-                    has_threads,
+                    has_threads: true,
+                    worktree_count,
                 });
 
-                Self::push_entries_by_display_time(
-                    &mut entries,
-                    matched_terminals,
-                    matched_threads,
-                    &mut current_session_ids,
-                    &mut current_thread_ids,
-                );
+                for thread in &matched_threads {
+                    if let Some(session_id) = &thread.metadata.session_id {
+                        current_session_ids.insert(session_id.clone());
+                    }
+                    current_thread_ids.insert(thread.metadata.thread_id);
+                }
+                let _matched_terminals = matched_terminals;
             } else {
                 let has_terminal_notifications = terminals
                     .iter()
@@ -1928,6 +2138,7 @@ impl Sidebar {
                 };
 
                 project_header_indices.push(entries.len());
+                let worktree_count = worktree_rows_for_project_group(group_key, mw, cx).len();
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
@@ -1936,20 +2147,21 @@ impl Sidebar {
                     waiting_thread_count,
                     has_notifications: has_thread_notifications || has_terminal_notifications,
                     is_active,
-                    has_threads,
+                    has_threads: true,
+                    worktree_count,
                 });
 
                 if is_collapsed {
                     continue;
                 }
 
-                Self::push_entries_by_display_time(
-                    &mut entries,
-                    terminals,
-                    threads,
-                    &mut current_session_ids,
-                    &mut current_thread_ids,
-                );
+                for thread in &threads {
+                    if let Some(session_id) = &thread.metadata.session_id {
+                        current_session_ids.insert(session_id.clone());
+                    }
+                    current_thread_ids.insert(thread.metadata.thread_id);
+                }
+                let _terminals = terminals;
             }
         }
 
@@ -2056,15 +2268,22 @@ impl Sidebar {
     ) -> impl Iterator<Item = EntryShape> + 'a {
         self.contents.entries.iter().map(move |entry| match entry {
             ListEntry::ProjectHeader {
-                key, has_threads, ..
-            } => EntryShape::ProjectHeader {
-                key: key.clone(),
-                has_threads: *has_threads,
-                is_collapsed: multi_workspace
+                key,
+                has_threads,
+                worktree_count,
+                ..
+            } => {
+                let is_collapsed = multi_workspace
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
-                    .unwrap_or(false),
-            },
+                    .unwrap_or(false);
+                EntryShape::ProjectHeader {
+                    key: key.clone(),
+                    has_threads: *has_threads,
+                    is_collapsed,
+                    worktree_count: if is_collapsed { 0 } else { *worktree_count },
+                }
+            }
             ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
             ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
         })
@@ -2192,6 +2411,7 @@ impl Sidebar {
                 has_notifications,
                 is_active: is_active_group,
                 has_threads,
+                worktree_count: _,
             } => {
                 self.project_header_menu_handles.entry(ix).or_default();
                 self.project_header_new_thread_menu_handles
@@ -2452,29 +2672,77 @@ impl Sidebar {
             )
             .block_mouse_except_scroll();
 
-        if !is_collapsed && !has_threads {
-            v_flex()
-                .w_full()
-                .child(header)
-                .child(
-                    h_flex()
-                        .px_2()
-                        .pt_1()
-                        .pb_2()
-                        .gap(px(7.))
-                        .child(Icon::new(IconName::Circle).size(IconSize::Small).color(
-                            Color::Custom(cx.theme().colors().icon_placeholder.opacity(0.1)),
-                        ))
-                        .child(
-                            Label::new("No threads yet")
-                                .size(LabelSize::Small)
-                                .color(Color::Placeholder),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            header.into_any_element()
+        if is_collapsed {
+            return header.into_any_element();
         }
+
+        let worktree_rows = self
+            .multi_workspace
+            .upgrade()
+            .map(|mw| worktree_rows_for_project_group(key, mw.read(cx), cx))
+            .unwrap_or_default();
+
+        v_flex()
+            .w_full()
+            .child(header)
+            .children(
+                worktree_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row_ix, row)| self.render_worktree_row(ix, row_ix, key, row, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_worktree_row(
+        &self,
+        header_ix: usize,
+        row_ix: usize,
+        key: &ProjectGroupKey,
+        row: SidebarWorktreeRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = key.clone();
+        let path = row.path.clone();
+        let color = cx.theme().colors();
+
+        h_flex()
+            .id(SharedString::from(format!(
+                "worktree-row-{header_ix}-{row_ix}"
+            )))
+            .w_full()
+            .px_2()
+            .pt_1()
+            .pb_1()
+            .gap(px(7.))
+            .cursor_pointer()
+            .when(row.is_active, |this| this.bg(color.element_selected))
+            .hover(|style| style.bg(color.element_hover))
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(if row.is_active {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+            )
+            .child(
+                Label::new(row.name)
+                    .size(LabelSize::Small)
+                    .when(row.is_active, |this| this.color(Color::Accent)),
+            )
+            .when_some(row.branch, |this, branch| {
+                this.child(
+                    Label::new(branch)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_or_open_worktree(&key, path.clone(), window, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_new_thread_button(
@@ -2485,221 +2753,17 @@ impl Sidebar {
         group_name: &SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let focus_handle = self.focus_handle.clone();
-
-        let menu_handle = self
-            .project_header_new_thread_menu_handles
-            .get(&ix)
-            .cloned()
-            .unwrap_or_default();
-        let is_menu_open = menu_handle.is_deployed();
-
-        let button = IconButton::new(
-            SharedString::from(format!("{id_prefix}project-header-new-thread-{ix}")),
+        let key = key.clone();
+        IconButton::new(
+            SharedString::from(format!("{id_prefix}project-header-new-worktree-{ix}")),
             IconName::Plus,
         )
-        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
         .icon_size(IconSize::Small)
-        .when(!is_menu_open, |this| this.visible_on_hover(group_name));
-
-        let open_workspaces = self
-            .multi_workspace
-            .upgrade()
-            .map(|mw| mw.read(cx).workspaces_for_project_group(key, cx))
-            .unwrap_or_default();
-
-        if open_workspaces.is_empty() {
-            let key = key.clone();
-            return button
-                .tooltip(move |_, cx| {
-                    Tooltip::for_action_in("Start New Agent Thread", &NewThread, &focus_handle, cx)
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_group_expanded(&key, true, cx);
-                    this.selection = None;
-                    if let Some(workspace) = this.workspace_for_group(&key, cx) {
-                        this.create_new_entry(&workspace, window, cx);
-                    } else {
-                        this.open_workspace_and_create_entry(
-                            &key,
-                            NewEntryTarget::LastCreatedKind,
-                            window,
-                            cx,
-                        );
-                    }
-                }))
-                .into_any_element();
-        }
-
-        let this = cx.weak_entity();
-        let key = key.clone();
-
-        PopoverMenu::new(SharedString::from(format!(
-            "{id_prefix}project-header-new-thread-menu-{ix}"
-        )))
-        .with_handle(menu_handle)
-        .trigger_with_tooltip(button, move |_, cx| {
-            Tooltip::for_action_in("Start New Agent Thread", &NewThread, &focus_handle, cx)
-        })
-        .anchor(gpui::Anchor::TopLeft)
-        .on_open(Rc::new({
-            let this = this.clone();
-            move |_window, cx| {
-                this.update(cx, |_sidebar, cx| cx.notify()).ok();
-            }
+        .visible_on_hover(group_name)
+        .tooltip(Tooltip::text("New Worktree"))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.create_worktree_for_group(&key, window, cx);
         }))
-        .menu(move |window, cx| {
-            let this = this.clone();
-            let key = key.clone();
-            let open_workspaces = open_workspaces.clone();
-            let active_workspace = this
-                .read_with(cx, |sidebar, cx| {
-                    sidebar
-                        .multi_workspace
-                        .upgrade()
-                        .map(|mw| mw.read(cx).workspace().clone())
-                })
-                .ok()
-                .flatten();
-            let workspace_labels: Vec<_> = open_workspaces
-                .iter()
-                .map(|workspace| workspace_menu_worktree_labels(workspace, cx))
-                .collect();
-
-            Some(ContextMenu::build(
-                window,
-                cx,
-                move |mut menu, _window, cx| {
-                    menu = menu.header("New Thread In…");
-
-                    for (workspace, labels) in open_workspaces
-                        .iter()
-                        .cloned()
-                        .zip(workspace_labels.iter().cloned())
-                    {
-                        let is_active_workspace = active_workspace.as_ref() == Some(&workspace);
-                        menu = menu.custom_entry(
-                            move |_window, _cx| {
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .justify_between()
-                                    .child(h_flex().min_w_0().gap_1().children(
-                                        labels.iter().enumerate().map(|(label_ix, label)| {
-                                            h_flex()
-                                                .gap_1()
-                                                .when(label_ix > 0, |this| {
-                                                    this.child(Label::new("•").alpha(0.25))
-                                                })
-                                                .child(label.render())
-                                                .into_any_element()
-                                        }),
-                                    ))
-                                    .when(is_active_workspace, |this| {
-                                        this.child(
-                                            Icon::new(IconName::Check)
-                                                .size(IconSize::Small)
-                                                .color(Color::Accent),
-                                        )
-                                    })
-                                    .into_any_element()
-                            },
-                            {
-                                let this = this.clone();
-                                let key = key.clone();
-                                let workspace = workspace.clone();
-                                move |window, cx| {
-                                    this.update(cx, |sidebar, cx| {
-                                        sidebar.set_group_expanded(&key, true, cx);
-                                        sidebar.selection = None;
-                                        sidebar.create_new_entry(&workspace, window, cx);
-                                    })
-                                    .ok();
-                                }
-                            },
-                        );
-                    }
-
-                    let base_workspace = active_workspace
-                        .as_ref()
-                        .filter(|workspace| open_workspaces.contains(workspace))
-                        .cloned()
-                        .or_else(|| open_workspaces.first().cloned());
-
-                    // Only offer worktree creation when the base project can
-                    // actually create one; otherwise the submenu would expand to
-                    // nothing. Mirrors the picker's `creation_blocked_reason`.
-                    let creation_blocked = base_workspace.as_ref().is_none_or(|base_workspace| {
-                        let project = base_workspace.read(cx).project().read(cx);
-                        project.is_via_collab() || project.repositories(cx).is_empty()
-                    });
-
-                    if let Some(base_workspace) = base_workspace.filter(|_| !creation_blocked) {
-                        menu = menu.separator().submenu("Create New Worktree…", {
-                            let this = this.clone();
-                            move |mut submenu, _window, submenu_cx| {
-                                let project = base_workspace.read(submenu_cx).project().clone();
-                                let project_ref = project.read(submenu_cx);
-                                let has_multiple_repositories =
-                                    project_ref.repositories(submenu_cx).len() > 1;
-                                let current_branch =
-                                    project_ref.active_repository(submenu_cx).and_then(|repo| {
-                                        repo.read(submenu_cx)
-                                            .branch
-                                            .as_ref()
-                                            .map(|branch| branch.name().to_string())
-                                    });
-                                let default_branch = this
-                                    .read_with(submenu_cx, |sidebar, _| {
-                                        match sidebar.worktree_default_branches.get(&key) {
-                                            Some(DefaultBranchCache::Resolved(branch)) => {
-                                                branch.clone()
-                                            }
-                                            _ => None,
-                                        }
-                                    })
-                                    .ok()
-                                    .flatten();
-
-                                let targets = worktree_create_targets(
-                                    has_multiple_repositories,
-                                    default_branch,
-                                    current_branch.as_deref(),
-                                );
-                                for target in targets {
-                                    let label = format!(
-                                        "Based on {}",
-                                        target.branch_label(
-                                            has_multiple_repositories,
-                                            current_branch.as_deref(),
-                                        )
-                                    );
-                                    let branch_target = target.branch_target();
-                                    let workspace = base_workspace.clone();
-                                    submenu = submenu.entry(label, None, move |window, cx| {
-                                        create_worktree_in_workspace(
-                                            &workspace,
-                                            branch_target.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-
-                                submenu
-                            }
-                        });
-                    }
-
-                    menu
-                },
-            ))
-        })
-        .anchor(gpui::Anchor::TopRight)
-        .offset(gpui::Point {
-            x: px(0.),
-            y: px(1.),
-        })
         .into_any_element()
     }
 
@@ -3169,6 +3233,7 @@ impl Sidebar {
             has_notifications,
             is_active,
             has_threads,
+            worktree_count: _,
         } = self.contents.entries.get(header_idx)?
         else {
             return None;
@@ -5704,6 +5769,7 @@ impl Sidebar {
         metadata.interacted_at.unwrap_or(metadata.updated_at)
     }
 
+    #[allow(dead_code)]
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
@@ -7151,9 +7217,9 @@ impl Sidebar {
     fn render_no_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_query = self.has_filter_query(cx);
         let message = if has_query {
-            "No threads match your search."
+            "No projects match your search."
         } else {
-            "No threads yet"
+            "No projects"
         };
 
         v_flex()
@@ -7196,11 +7262,10 @@ impl Sidebar {
 
     fn render_sidebar_header(
         &self,
-        no_open_projects: bool,
+        _no_open_projects: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let has_query = self.has_filter_query(cx);
+    ) -> Option<impl IntoElement> {
         let sidebar_on_left = self.side(cx) == SidebarSide::Left;
         let sidebar_on_right = self.side(cx) == SidebarSide::Right;
         let not_fullscreen = !window.is_fullscreen() && !window.is_simple_fullscreen();
@@ -7208,66 +7273,41 @@ impl Sidebar {
         let left_window_controls = !cfg!(target_os = "macos") && not_fullscreen && sidebar_on_left;
         let right_window_controls =
             !cfg!(target_os = "macos") && not_fullscreen && sidebar_on_right;
+
+        // Search UI is no longer rendered in the header. Skip an empty strip so
+        // the project list starts at the top when there is no window chrome
+        // (typical on Linux, which has no traffic lights in the sidebar).
+        if !traffic_lights && !left_window_controls && !right_window_controls {
+            return None;
+        }
+
         let header_height = platform_title_bar_height(window);
 
-        h_flex()
-            .h(header_height)
-            .map(|header| match window.window_decorations() {
-                Decorations::Client { .. } => header.mt(px(-1.)),
-                Decorations::Server => header.mt_px().pb_px(),
-            })
-            .when(left_window_controls, |this| {
-                this.children(Self::render_left_window_controls(window, cx))
-            })
-            .map(|this| {
-                if traffic_lights {
-                    this.pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
-                } else if !left_window_controls {
-                    this.pl_1p5()
-                } else {
-                    this
-                }
-            })
-            .when(!right_window_controls, |this| this.pr_1p5())
-            .gap_1()
-            .when(!no_open_projects, |this| {
-                this.border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .when(traffic_lights, |this| {
-                        this.child(Divider::vertical().color(ui::DividerColor::Border))
-                    })
-                    .child(
-                        div().ml_1().child(
-                            Icon::new(IconName::MagnifyingGlass)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .child(self.render_filter_input(cx))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when(
-                                self.selection.is_some()
-                                    && !self.filter_editor.focus_handle(cx).is_focused(window),
-                                |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
-                            )
-                            .when(has_query, |this| {
-                                this.child(
-                                    IconButton::new("clear_filter", IconName::Close)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Clear Search"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_filter_editor_text(window, cx);
-                                            this.update_entries(cx);
-                                        })),
-                                )
-                            }),
-                    )
-            })
-            .when(right_window_controls, |this| {
-                this.children(Self::render_right_window_controls(window, cx))
-            })
+        Some(
+            h_flex()
+                .h(header_height)
+                .map(|header| match window.window_decorations() {
+                    Decorations::Client { .. } => header.mt(px(-1.)),
+                    Decorations::Server => header.mt_px().pb_px(),
+                })
+                .when(left_window_controls, |this| {
+                    this.children(Self::render_left_window_controls(window, cx))
+                })
+                .map(|this| {
+                    if traffic_lights {
+                        this.pl(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                    } else if !left_window_controls {
+                        this.pl_1p5()
+                    } else {
+                        this
+                    }
+                })
+                .when(!right_window_controls, |this| this.pr_1p5())
+                .gap_1()
+                .when(right_window_controls, |this| {
+                    this.children(Self::render_right_window_controls(window, cx))
+                }),
+        )
     }
 
     fn render_left_window_controls(window: &Window, cx: &mut App) -> Option<AnyElement> {
@@ -7851,7 +7891,7 @@ impl Render for Sidebar {
             .border_color(color.border)
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this
-                    .child(self.render_sidebar_header(no_open_projects, window, cx))
+                    .children(self.render_sidebar_header(no_open_projects, window, cx))
                     .map(|this| {
                         if no_open_projects {
                             this.child(self.render_empty_state(cx))

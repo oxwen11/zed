@@ -195,8 +195,14 @@ function sign_app_binaries() {
     echo "Downloading git binary"
     download_git "${target_triple}" "${app_path}/Contents/MacOS/git"
 
-    # Note: The app identifier for our development builds is the same as the app identifier for nightly.
-    cp crates/zed/contents/$channel/embedded.provisionprofile "${app_path}/Contents/"
+    # Official Zed runners persist this profile outside git. Skip it for unsigned
+    # / local builds so Agentty.app can still be produced without Apple signing.
+    provision_profile="crates/zed/contents/${channel}/embedded.provisionprofile"
+    if [[ -f "${provision_profile}" ]]; then
+        cp "${provision_profile}" "${app_path}/Contents/"
+    else
+        echo "Skipping ${provision_profile} (not present; unsigned build)"
+    fi
 
     if [[ $can_code_sign = true ]]; then
         echo "Code signing binaries"

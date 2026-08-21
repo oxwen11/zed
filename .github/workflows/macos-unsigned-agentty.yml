@@ -1,0 +1,41 @@
+# Unsigned macOS build for Agentty. No Zed signing/notarization.
+# Does not publish to zed-industries. First launch: right-click Open.
+name: macos-unsigned-agentty
+on:
+  workflow_dispatch:
+  push:
+    branches: [cursor/terminal-first-launch-4762]
+
+jobs:
+  bundle:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      ALLOW_MISSING_LICENSES: "1"
+      MACOS_SIGNING_KEY: "-"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
+          xcodebuild -version
+      - name: Install build dependencies
+        run: brew install cmake protobuf
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-apple-darwin
+      - name: Bundle unsigned macOS app
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agentty-macos-aarch64
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error

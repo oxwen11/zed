@@ -23,7 +23,6 @@ use collab_ui::channel_view::ChannelView;
 use collections::HashMap;
 use crashes::InitCrashHandler;
 use db::kvp::{GlobalKeyValueStore, KeyValueStore};
-use editor::Editor;
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
 use futures::{FutureExt, StreamExt, channel::oneshot, future};
@@ -1548,7 +1547,7 @@ pub(crate) async fn restore_or_create_workspace(
                         match restore_on_startup {
                             workspace::RestoreOnStartupBehavior::Launchpad => {}
                             _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
+                                terminal_view::open_default_center_terminal(workspace, window, cx);
                             }
                         }
                     },
@@ -1569,7 +1568,7 @@ pub(crate) async fn restore_or_create_workspace(
                     match restore_on_startup {
                         workspace::RestoreOnStartupBehavior::Launchpad => {}
                         _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
+                            terminal_view::open_default_center_terminal(workspace, window, cx);
                         }
                     }
                 },
