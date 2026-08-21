@@ -8,7 +8,7 @@ on:
 
 jobs:
   bundle:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
@@ -17,6 +17,14 @@ jobs:
       MACOS_SIGNING_KEY: "-"
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
+          xcodebuild -version
       - name: Install build dependencies
         run: brew install cmake protobuf
       - name: Install Rust
