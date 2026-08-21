@@ -3,6 +3,8 @@
 name: macos-unsigned-agentty
 on:
   workflow_dispatch:
+  push:
+    branches: [cursor/terminal-first-launch-4762]
 
 jobs:
   bundle:
